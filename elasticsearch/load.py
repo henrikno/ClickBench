@@ -2,12 +2,14 @@ import requests
 import json
 import gzip
 from itertools import islice
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # Number of documents per bulk request
 BULK_SIZE = 10000
 ES_URL = "http://localhost:9200/_bulk"
 INDEX = "hits"
 TOTAL_RECORDS = 99997497
+PARALLEL_REQUESTS = 10
 
 # Precompute action metadata line once
 ACTION_META_BYTES = (json.dumps({"index": {"_index": INDEX}}) + "\n").encode("utf-8")
@@ -48,14 +50,31 @@ def main():
         # Read compressed NDJSON directly from hits.json.gz, decompressing on the fly
         with gzip.open("hits.json.gz", mode="rt", encoding="utf-8") as f:
             print("Reading from hits.json.gz")
-            while True:
-                docs = list(islice(f, BULK_SIZE))
-                if not docs:
-                    break
-                batch_num += 1
-                total_docs += send_bulk(session, docs, batch_num)
-                pct = (total_docs / TOTAL_RECORDS) * 100 if TOTAL_RECORDS else 0
-                print(f" {pct:.2f}% ({total_docs}/{TOTAL_RECORDS})")
+
+            with ThreadPoolExecutor(max_workers=PARALLEL_REQUESTS) as executor:
+                futures = {}
+
+                while True:
+                    # Submit up to PARALLEL_REQUESTS batches
+                    while len(futures) < PARALLEL_REQUESTS:
+                        docs = list(islice(f, BULK_SIZE))
+                        if not docs:
+                            break
+                        batch_num += 1
+                        future = executor.submit(send_bulk, session, docs, batch_num)
+                        futures[future] = batch_num
+
+                    if not futures:
+                        break
+
+                    # Wait for at least one to complete
+                    done, _ = as_completed(futures).__next__(), None
+                    docs_sent = done.result()
+                    total_docs += docs_sent
+                    del futures[done]
+
+                    pct = (total_docs / TOTAL_RECORDS) * 100 if TOTAL_RECORDS else 0
+                    print(f" {pct:.2f}% ({total_docs}/{TOTAL_RECORDS})")
 
     print(f"\nTotal docs sent: {total_docs}")
 
